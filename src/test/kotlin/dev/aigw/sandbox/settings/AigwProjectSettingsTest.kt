@@ -30,6 +30,13 @@ class AigwProjectSettingsTest {
     }
 
     @Test
+    fun newProjectStateHasEmptyCloudFilesAndPromptNotDismissed() {
+        val state = ProjectState()
+        assertEquals(emptyList<String>(), state.cloudEnvFiles.toList())
+        assertEquals(false, state.importPromptDismissed)
+    }
+
+    @Test
     fun effectivePortFallsBack() {
         assertEquals(8020, AigwAppSettings.effectivePort(0))
         assertEquals(8020, AigwAppSettings.effectivePort(70000))

@@ -11,6 +11,8 @@ class ProjectState : BaseState() {
     var sandboxName by string("")
     var envFiles by list<String>()
     var envArgs by list<String>()
+    var cloudEnvFiles by list<String>()
+    var importPromptDismissed by property(false)
 }
 
 @Service(Service.Level.PROJECT)
