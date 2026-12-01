@@ -1,0 +1,60 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: UG Claude
+description: Unity Gateway CLI (ug) and Databricks CLI, for Claude Code with Databricks licensing
+sourceUrl: https://github.com/databricks/unity-gateway
+
+requires: [claude]
+
+capabilities:
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - description: Install the Unity Gateway CLI (ug)
+          user: agent
+          env: &net-env
+            - HTTP_PROXY
+            - HTTPS_PROXY
+            - NO_PROXY
+            - http_proxy
+            - https_proxy
+            - no_proxy
+            - SSL_CERT_FILE
+            - SSL_CERT_DIR
+            - REQUESTS_CA_BUNDLE
+          command: >-
+            set -e;
+            if ! command -v ug >/dev/null 2>&1; then
+            venv="$HOME/.local/share/ug/venv";
+            python3 -m venv "$venv";
+            "$venv/bin/pip" install --quiet --disable-pip-version-check
+            ${REQUESTS_CA_BUNDLE:+--cert "$REQUESTS_CA_BUNDLE"}
+            https://github.com/databricks/unity-gateway/archive/refs/heads/main.zip;
+            mkdir -p "$HOME/.local/bin";
+            ln -sf "$venv/bin/ug" "$HOME/.local/bin/ug";
+            fi
+
+        - description: Install the Databricks CLI
+          user: agent
+          env: *net-env
+          command: >-
+            set -e;
+            if ! command -v databricks >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh |
+            DATABRICKS_RUNTIME_VERSION=onboarding sh;
+            mkdir -p "$HOME/.local/bin";
+            ln -sf "$HOME/bin/databricks" "$HOME/.local/bin/databricks";
+            fi
+
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          - github.com:443
+          - codeload.github.com:443
+          - objects.githubusercontent.com:443
+          - release-assets.githubusercontent.com:443
+          - raw.githubusercontent.com:443
+          - pypi.org:443
+          - files.pythonhosted.org:443
