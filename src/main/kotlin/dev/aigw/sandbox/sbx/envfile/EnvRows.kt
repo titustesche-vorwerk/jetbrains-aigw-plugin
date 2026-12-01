@@ -42,9 +42,10 @@ class SecretRow(
     var refresh: String = "", var backend: String = "", var noVerify: Boolean = false, val extra: Extra = LinkedHashMap(),
 )
 
+/** [extra] is the kind block (`apiKey:`/`oauth:`); [serviceExtra] is the whole `bindings.<service>` map as loaded. */
 class BindingRow(
     var service: String = "", var kind: String = "apiKey", var domains: MutableList<String> = mutableListOf(),
-    val extra: Extra = LinkedHashMap(),
+    val extra: Extra = LinkedHashMap(), val serviceExtra: Extra = LinkedHashMap(),
 )
 
 class RegistryRow(
@@ -239,19 +240,31 @@ fun writeSecrets(doc: EnvDoc, rows: List<SecretRow>) {
 // ---- bindings ----
 
 fun readBindings(doc: EnvDoc): List<BindingRow> = asMap(doc.get("bindings")).orEmpty().flatMap { (service, raw) ->
-    asMap(raw).orEmpty().mapNotNull { (kind, block) ->
+    val svc = asMap(raw).orEmpty()
+    val rows = svc.mapNotNull { (kind, block) ->
         val m = asMap(block) ?: return@mapNotNull null
-        BindingRow(service, kind, strList(m["domains"]), copyOf(m))
+        BindingRow(service, kind, strList(m["domains"]), copyOf(m), copyOf(svc))
     }
+    // A service without kind blocks still keeps its other keys (written back from serviceExtra).
+    rows.ifEmpty { if (svc.isEmpty()) emptyList() else listOf(BindingRow(service, "", extra = LinkedHashMap(), serviceExtra = copyOf(svc))) }
 }
 
+/**
+ * Writes one entry per service, starting from the service map a row of it was loaded from, so keys that aren't
+ * kind blocks keep their place; kind blocks no row writes anymore are dropped. Rows with a blank kind add no block.
+ */
 fun writeBindings(doc: EnvDoc, rows: List<BindingRow>) {
     val out = LinkedHashMap<String, Any?>()
-    for (r in rows) {
-        if (r.service.isBlank() || r.kind.isBlank()) continue
-        @Suppress("UNCHECKED_CAST")
-        val svc = out.getOrPut(r.service) { LinkedHashMap<String, Any?>() } as MutableMap<String, Any?>
-        svc[r.kind] = copyOf(r.extra).apply { put("domains", r.domains.filter { it.isNotBlank() }.toMutableList<Any?>()) }
+    val byService = rows.filter { it.service.isNotBlank() }.groupBy { it.service }
+    for ((service, svcRows) in byService) {
+        val kinds = svcRows.map { it.kind }.filter { it.isNotBlank() }.toSet()
+        val svc = copyOf(svcRows.firstOrNull { it.serviceExtra.isNotEmpty() }?.serviceExtra ?: emptyMap())
+        svc.entries.removeIf { (k, v) -> v is Map<*, *> && k !in kinds }
+        for (r in svcRows) {
+            if (r.kind.isBlank()) continue
+            svc[r.kind] = copyOf(r.extra).apply { put("domains", r.domains.filter { it.isNotBlank() }.toMutableList<Any?>()) }
+        }
+        if (svc.isNotEmpty()) out[service] = svc
     }
     store(doc, listOf("bindings"), out)
 }
@@ -271,10 +284,10 @@ fun writeRegistries(doc: EnvDoc, rows: List<RegistryRow>) {
     for (r in rows) {
         if (r.host.isBlank()) continue
         out[r.host] = copyOf(r.extra).apply {
-            put("secret", LinkedHashMap<String, Any?>().also { it[kindKey(r.secretKind)] = r.secret })
+            put("secret", (asMap(get("secret"))?.let(::copyOf) ?: LinkedHashMap()).apply { putSource(r.secretKind, r.secret) })
             val uk = r.usernameKind
             if (uk == null || r.username.isBlank()) remove("username")
-            else put("username", LinkedHashMap<String, Any?>().also { it[kindKey(uk)] = r.username })
+            else put("username", (asMap(get("username"))?.let(::copyOf) ?: LinkedHashMap()).apply { putSource(uk, r.username) })
         }
     }
     store(doc, listOf("registries"), out)

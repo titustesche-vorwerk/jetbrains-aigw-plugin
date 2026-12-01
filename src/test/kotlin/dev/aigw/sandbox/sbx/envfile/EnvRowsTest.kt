@@ -157,4 +157,45 @@ foo:
         writePorts(doc, rows)
         assertTrue(!(doc.get("ports") as List<*>)[0].let { (it as Map<*, *>).containsKey("host") })
     }
+
+    @Test
+    fun unknownBindingAndRegistryKeysSurvive() {
+        val text = """
+bindings:
+  github:
+    note: keep
+    apiKey:
+      domains:
+        - api.github.com
+      header: X-Token
+  plain:
+    foo: bar
+registries:
+  ghcr.io:
+    secret:
+      command: gh auth token
+      snapshot: true
+    username:
+      value: me
+      foo: bar
+""".trimStart()
+        val doc = parseEnvYaml(text)
+        val original = deepCopy(doc.root)
+        writeBindings(doc, readBindings(doc))
+        writeRegistries(doc, readRegistries(doc))
+        assertEquals(original, doc.root)
+        assertEquals(dumpEnvYaml(parseEnvYaml(text)), dumpEnvYaml(doc))
+
+        val rows = readBindings(doc).filter { it.service == "github" }
+        rows[0].domains = mutableListOf("example.com")
+        val regs = readRegistries(doc)
+        regs[0].secret = "other"
+        writeBindings(doc, rows)
+        writeRegistries(doc, regs)
+        assertEquals("keep", doc.get("bindings", "github", "note"))
+        assertEquals("X-Token", doc.get("bindings", "github", "apiKey", "header"))
+        assertEquals(listOf("example.com"), doc.get("bindings", "github", "apiKey", "domains"))
+        assertEquals(mapOf("command" to "other", "snapshot" to true), doc.get("registries", "ghcr.io", "secret"))
+        assertEquals("bar", doc.get("registries", "ghcr.io", "username", "foo"))
+    }
 }
