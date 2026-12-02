@@ -13,6 +13,11 @@ class ProjectState : BaseState() {
     var envArgs by list<String>()
     var cloudEnvFiles by list<String>()
     var importPromptDismissed by property(false)
+
+    /** Chat: the Claude session to resume after an IDE restart, and the model/effort picked last (empty = Claude's default). */
+    var chatSessionId by string("")
+    var chatModel by string("")
+    var chatEffort by string("")
 }
 
 @Service(Service.Level.PROJECT)
