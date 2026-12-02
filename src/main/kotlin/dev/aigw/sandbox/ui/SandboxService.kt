@@ -373,29 +373,8 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
 
     // ---- env file setup ----
 
-    /**
-     * EDT entry for Create: opens the env file setup when one of the project's env files is missing, otherwise
-     * creates the project sandbox right away ([start] with null).
-     */
-    fun createOrSetup() {
-        val dir = projectDir() ?: return start(null)
-        val files = AigwProjectSettings.getInstance(project).effectiveEnvFiles()
-        cs.launch {
-            val missing = try {
-                withContext(Dispatchers.IO) { needsSetup(files) { !Files.isRegularFile(dir.resolve(it).normalize()) } }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AigwNotifications.error(project, "Could not check the env files", e.message ?: e.toString())
-                return@launch
-            }
-            withContext(Dispatchers.EDT) {
-                AigwNotifications.guard(project, "Create project sandbox") {
-                    if (missing) openEnvSetup(fromCreate = true) else start(null)
-                }
-            }
-        }
-    }
+    /** EDT entry for Create: [start] with null, which opens the env file setup when an env file is missing. */
+    fun createOrSetup() = start(null)
 
     /**
      * EDT entry: loads [localPaths] / [cloudPaths] (default: the configured ones, see [setupPaths]) off the EDT and
@@ -780,10 +759,32 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
 
     /**
      * Starts [s], or creates the project sandbox when [s] is null. The project sandbox goes through
-     * `sbx --no-input env run --detach …` in a Run console; other sandboxes are woken with `sbx exec <name> true`.
+     * `sbx --no-input env run --detach …` in a Run console, unless one of its env files is missing: then the env file
+     * setup dialog opens instead. Other sandboxes are woken with `sbx exec <name> true`.
      */
     fun start(s: Sandbox?) {
-        if (s != null && !isNamedProjectSandbox(s)) wake(s) else runProjectEnvRun(s, force = false)
+        if (s != null && !isNamedProjectSandbox(s)) wake(s) else runProjectEnvRunOrSetup(s)
+    }
+
+    /** Every Create/Start of the project sandbox (toolbar, card, "Create again", Pull's start offer) passes here. */
+    private fun runProjectEnvRunOrSetup(s: Sandbox?) {
+        val dir = projectDir() ?: return runProjectEnvRun(s, force = false)
+        val files = AigwProjectSettings.getInstance(project).effectiveEnvFiles()
+        cs.launch {
+            val missing = try {
+                withContext(Dispatchers.IO) { needsSetup(files) { !Files.isRegularFile(dir.resolve(it).normalize()) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AigwNotifications.error(project, "Could not check the env files", e.message ?: e.toString())
+                return@launch
+            }
+            withContext(Dispatchers.EDT) {
+                AigwNotifications.guard(project, if (s == null) "Create project sandbox" else "Start ${s.name}") {
+                    if (missing) openEnvSetup(fromCreate = true) else runProjectEnvRun(s, force = false)
+                }
+            }
+        }
     }
 
     private fun runProjectEnvRun(s: Sandbox?, force: Boolean) {
