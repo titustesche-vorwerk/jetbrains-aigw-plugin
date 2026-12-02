@@ -772,7 +772,7 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
         val files = AigwProjectSettings.getInstance(project).effectiveEnvFiles()
         cs.launch {
             val missing = try {
-                withContext(Dispatchers.IO) { needsSetup(files) { !Files.isRegularFile(dir.resolve(it).normalize()) } }
+                withContext(Dispatchers.IO) { needsSetup(files) { Files.isRegularFile(dir.resolve(it).normalize()) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
