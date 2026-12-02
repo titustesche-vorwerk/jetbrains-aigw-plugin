@@ -19,6 +19,7 @@ import com.intellij.ui.ScrollPaneFactory
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import dev.aigw.sandbox.chat.ui.ChatToolWindowFactory
 import dev.aigw.sandbox.sbx.Sandbox
 import dev.aigw.sandbox.sbx.SandboxStatus
 import dev.aigw.sandbox.sbx.envfile.setupPaths
@@ -105,6 +106,7 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
         private val status = JBLabel()
         private val toggle = iconButton(AllIcons.Actions.Execute)
         private val connect = iconButton(TerminalIcons.OpenTerminal_13x13)
+        private val chat = iconButton(AllIcons.Toolwindows.ToolWindowMessages)
         private val more = iconButton(AllIcons.Actions.More)
         private val signIn = JButton()
         private val branchModel = DefaultComboBoxModel<String>()
@@ -135,7 +137,7 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
             val header = JPanel(BorderLayout()).apply {
                 isOpaque = false
                 add(names, BorderLayout.CENTER)
-                add(row(FlowLayout.RIGHT, toggle, connect, more), BorderLayout.EAST)
+                add(row(FlowLayout.RIGHT, toggle, chat, connect, more), BorderLayout.EAST)
             }
             val body = JPanel(VerticalFlowLayout(VerticalFlowLayout.TOP, 0, JBUI.scale(2), true, false)).apply {
                 isOpaque = false
@@ -149,6 +151,7 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
                 act("Start/Stop") { s -> if (s.status == SandboxStatus.RUNNING) service.stop(s) else service.start(s) }
             }
             connect.addActionListener { act("Connect") { service.connectAction.perform(project, it) } }
+            chat.addActionListener { act("Chat") { ChatToolWindowFactory.show(project) } }
             more.addActionListener {
                 val s = sandbox ?: return@addActionListener
                 val st = state(s)
@@ -200,6 +203,8 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
             toggle.icon = if (st.toggleIsStop) AllIcons.Actions.Suspend else AllIcons.Actions.Execute
             toggle.apply(st.toggle)
             connect.apply(st.connect)
+            chat.isVisible = st.showGitRow // the chat talks to the project sandbox only
+            chat.toolTipText = "Chat with Claude in this sandbox"
             more.toolTipText = "More actions"
 
             signInRow.isVisible = st.signIn.visible

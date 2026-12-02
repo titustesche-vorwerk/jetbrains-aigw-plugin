@@ -7,6 +7,11 @@
     <depends>com.intellij.modules.platform</depends>
     <depends>Git4Idea</depends>
     <depends>org.jetbrains.plugins.terminal</depends>
+    <!-- Compose + Jewel for the chat window (bundled with the IDE). -->
+    <depends>com.intellij.modules.compose</depends>
+    <dependencies>
+        <module name="intellij.platform.jewel.markdown.ideLafBridgeStyling"/>
+    </dependencies>
 
     <extensions defaultExtensionNs="com.intellij">
         <applicationService serviceImplementation="dev.aigw.sandbox.settings.AigwAppSettings"/>
@@ -15,6 +20,8 @@
                              id="dev.aigw.sandbox.settings" displayName="AIGW Sandbox"/>
         <toolWindow id="AIGW Sandboxes" anchor="right" icon="AllIcons.Nodes.Deploy"
                     factoryClass="dev.aigw.sandbox.ui.SandboxToolWindowFactory"/>
+        <toolWindow id="AIGW Chat" anchor="right" icon="AllIcons.Toolwindows.ToolWindowMessages"
+                    factoryClass="dev.aigw.sandbox.chat.ui.ChatToolWindowFactory"/>
         <statusBarWidgetFactory id="AigwStatus" order="first"
                                 implementation="dev.aigw.sandbox.ui.AigwStatusWidgetFactory"/>
         <postStartupActivity implementation="dev.aigw.sandbox.ui.envsetup.ImportEnvFilesActivity"/>
