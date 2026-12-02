@@ -31,9 +31,31 @@ if [ -n "${'$'}2" ]; then
 fi
 """
 
-/** Deletes every chat snapshot ref (a new conversation starts clean). */
+/**
+ * Deletes chat snapshot refs older than `$1` days. Snapshots are kept per conversation
+ * (`refs/aigw/chat/<session id>/…`), so earlier conversations still show their diffs when they're opened again.
+ */
 internal const val PRUNE_SCRIPT = """cd "${'$'}(git rev-parse --show-toplevel)" || exit 0
-git for-each-ref --format='%(refname)' refs/aigw/chat | while read -r r; do git update-ref -d "${'$'}r"; done
+cutoff=${'$'}(( ${'$'}(date +%s) - ${'$'}1 * 86400 ))
+git for-each-ref --format='%(committerdate:unix) %(refname)' refs/aigw/chat | while read -r t r; do
+  [ "${'$'}t" -lt "${'$'}cutoff" ] && git update-ref -d "${'$'}r"
+done
+exit 0
+"""
+
+/** Lists the snapshot refs of conversation `$1` (`<commit> <ref>` lines). */
+internal const val LIST_SNAPSHOTS_SCRIPT = """cd "${'$'}(git rev-parse --show-toplevel)" || exit 0
+git for-each-ref --format='%(objectname) %(refname)' "refs/aigw/chat/${'$'}1/"
+"""
+
+/** Each argument is `<turn>:<before>:<after>`; prints `@@ <turn> <before>`, the after commit, then the `--name-status` diff. */
+internal const val TURN_DIFFS_SCRIPT = """cd "${'$'}(git rev-parse --show-toplevel)" || exit 0
+for p in "${'$'}@"; do
+  n=${'$'}{p%%:*}; rest=${'$'}{p#*:}; b=${'$'}{rest%%:*}; a=${'$'}{rest#*:}
+  echo "@@ ${'$'}n ${'$'}b"
+  echo "${'$'}a"
+  git -c core.quotePath=false diff --name-status --no-renames "${'$'}b" "${'$'}a" -- || true
+done
 """
 
 data class Snapshot(val commit: String, val changes: List<EditedFile>)
@@ -63,8 +85,23 @@ class SandboxSnapshots(private val sbx: SbxClient, private val sandbox: String, 
         return if (r.ok) parseSnapshotOutput(r.stdout, diffAgainst) else null
     }
 
-    fun prune() {
-        sbx.exec(sandbox, listOf("sh", "-c", PRUNE_SCRIPT), workDir)
+    /** Drops snapshots older than [maxAgeDays]. */
+    fun prune(maxAgeDays: Int = 30) {
+        sbx.exec(sandbox, listOf("sh", "-c", PRUNE_SCRIPT, "aigw-prune", maxAgeDays.toString()), workDir)
+    }
+
+    /** The snapshots conversation [key] left, label (`base`, `t<n>-before`, `t<n>-after`) → commit. */
+    fun refs(key: String): Map<String, String> {
+        val r = sbx.exec(sandbox, listOf("sh", "-c", LIST_SNAPSHOTS_SCRIPT, "aigw-refs", key), workDir)
+        return if (r.ok) parseSnapshotRefs(r.stdout, key) else emptyMap()
+    }
+
+    /** What each of [turns] changed, by turn number. Turns whose snapshots are gone are left out. */
+    fun turnDiffs(turns: List<TurnSnapshots>): Map<Int, List<EditedFile>> {
+        if (turns.isEmpty()) return emptyMap()
+        val args = turns.map { "${it.turn}:${it.before}:${it.after}" }
+        val r = sbx.exec(sandbox, listOf("sh", "-c", TURN_DIFFS_SCRIPT, "aigw-diffs") + args, workDir)
+        return if (r.ok) parseTurnDiffs(r.stdout) else emptyMap()
     }
 
     /** [path] as of snapshot [commit], or null if it doesn't exist there. */
