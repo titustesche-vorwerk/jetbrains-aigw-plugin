@@ -21,6 +21,8 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import dev.aigw.sandbox.sbx.Sandbox
 import dev.aigw.sandbox.sbx.SandboxStatus
+import dev.aigw.sandbox.sbx.envfile.setupPaths
+import dev.aigw.sandbox.settings.AigwProjectSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.map
@@ -41,7 +43,7 @@ import javax.swing.JPanel
 import javax.swing.SwingConstants
 
 /**
- * Sandboxes tool window: a toolbar (Refresh, Create) above one card per sandbox. Every control's state comes from
+ * Sandboxes tool window: a toolbar (Refresh, Create, Edit Env Files) above one card per sandbox. Every control's state comes from
  * [cardState]; every click goes through [AigwNotifications.guard] (write-intent lock, errors become notifications).
  */
 class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToolWindowPanel(true, true) {
@@ -53,7 +55,7 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
     private val cards = LinkedHashMap<String, SandboxCard>()
 
     init {
-        val group = DefaultActionGroup(RefreshAction(), CreateAction())
+        val group = DefaultActionGroup(RefreshAction(), CreateAction(), EditEnvFilesAction())
         val tb = ActionManager.getInstance().createActionToolbar("AigwSandboxes", group, true)
         tb.targetComponent = this
         toolbar = tb.component
@@ -259,7 +261,21 @@ class SandboxPanel(private val project: Project, parent: Disposable) : SimpleToo
             e.presentation.isEnabled = service.canCreateProjectSandbox()
         }
 
-        override fun actionPerformed(e: AnActionEvent) = service.start(null)
+        override fun actionPerformed(e: AnActionEvent) =
+            AigwNotifications.guard(project, "Create project sandbox") { service.createOrSetup() }
+    }
+
+    private inner class EditEnvFilesAction :
+        DumbAwareAction("Edit Env Files…", "Edit this project's sandbox env files", AllIcons.Actions.Edit) {
+        override fun getActionUpdateThread() = ActionUpdateThread.BGT
+        override fun update(e: AnActionEvent) {
+            e.presentation.isEnabled = service.projectDir() != null
+        }
+
+        override fun actionPerformed(e: AnActionEvent) = AigwNotifications.guard(project, "Edit env files") {
+            val st = AigwProjectSettings.getInstance(project).state
+            service.openEnvSetup(setupPaths(st.envFiles), st.cloudEnvFiles.toList())
+        }
     }
 
     private fun statusText(status: SandboxStatus) = when (status) {
