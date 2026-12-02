@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -14,12 +16,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,12 +34,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -150,10 +157,23 @@ private fun Header(state: ChatState, onPicker: () -> Unit, onHistory: () -> Unit
 private fun Messages(state: ChatState, ide: ChatIdeActions, onOpen: (String) -> Unit, modifier: Modifier) {
     val items = state.transcript.items
     val listState = rememberLazyListState()
-    // Follow the conversation: scroll to the end when an item is added or the last one grows.
-    val lastSize = (items.lastOrNull() as? AssistantTextItem)?.text?.length ?: 0
-    LaunchedEffect(items.size, lastSize, state.transcript.status) {
-        if (items.isNotEmpty()) listState.scrollToItem(items.size) // the footer row
+    // The latest user message goes to the top of the view and the reply grows below it, with blank space under the
+    // reply until it fills the view. The view doesn't follow the reply beyond that; earlier messages are above.
+    val anchor = items.indexOfLast { it is UserItem }
+    val anchorKey = items.getOrNull(anchor)?.id
+    var bottomPad by remember { mutableIntStateOf(0) }
+    LaunchedEffect(state.conversationId, anchorKey) {
+        if (anchorKey == null) {
+            bottomPad = 0
+            return@LaunchedEffect
+        }
+        // Enough room to scroll the message to the top; trimmed to fit right after.
+        bottomPad = maxOf(bottomPad, listState.viewportHeight())
+        listState.animateScrollToItem(anchor)
+    }
+    LaunchedEffect(listState, anchorKey) {
+        if (anchorKey == null) return@LaunchedEffect
+        snapshotFlow { listState.padBelow(anchorKey) }.collect { pad -> if (pad != null) bottomPad = pad }
     }
     VerticallyScrollableContainer(listState, modifier) {
         LazyColumn(
@@ -219,8 +239,30 @@ private fun Messages(state: ChatState, ide: ChatIdeActions, onOpen: (String) -> 
                     Spacer(Modifier.size(4.dp))
                 }
             }
+            item(BOTTOM_PAD_KEY) {
+                Spacer(Modifier.height(with(LocalDensity.current) { bottomPad.toDp() }))
+            }
         }
     }
+}
+
+private const val BOTTOM_PAD_KEY = "bottom-pad"
+
+private fun LazyListState.viewportHeight() = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
+
+/**
+ * The blank space (px) the list needs at its end so that item [anchorKey] can sit at the top of the view, or null if
+ * that can't be told from what's on screen (the anchor is scrolled out of view): then the space stays as it is.
+ * The distance from the anchor to the pad item doesn't depend on the scroll position or on the pad itself.
+ */
+private fun LazyListState.padBelow(anchorKey: String): Int? {
+    val visible = layoutInfo.visibleItemsInfo
+    val a = visible.firstOrNull { it.key == anchorKey } ?: return null
+    val viewport = viewportHeight()
+    val pad = visible.firstOrNull { it.key == BOTTOM_PAD_KEY }
+    if (pad != null) return (viewport - (pad.offset - a.offset)).coerceAtLeast(0)
+    val last = visible.lastOrNull() ?: return null
+    return if (last.offset + last.size - a.offset >= viewport) 0 else null
 }
 
 @Composable
@@ -245,19 +287,29 @@ private fun ChatRow(item: ChatItem, ide: ChatIdeActions) {
     }
 }
 
+/** The user's message: a box on the right, as wide as its text up to 85% of the panel. Claude's replies stay unboxed. */
 @Composable
 private fun UserBubble(item: UserItem, ide: ChatIdeActions) {
-    Column(
-        Modifier.fillMaxWidth()
-            .background(JewelTheme.globalColors.borders.normal.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (item.text.isNotEmpty()) Text(item.text)
-        if (item.attachments.isNotEmpty()) {
-            Text("Attached: ${item.attachments.joinToString(", ")}", color = JewelTheme.globalColors.text.info)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        val shape = RoundedCornerShape(10.dp)
+        // Tinted with the accent (focus ring) color: grey on grey was hard to tell from the replies. Translucent, so it
+        // works on light and dark themes alike.
+        val accent = JewelTheme.globalColors.outlines.focused
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            Column(
+                Modifier.widthIn(max = maxWidth * 0.85f)
+                    .background(accent.copy(alpha = 0.16f), shape)
+                    .border(1.dp, accent.copy(alpha = 0.5f), shape)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (item.text.isNotEmpty()) Text(item.text)
+                if (item.attachments.isNotEmpty()) {
+                    Text("Attached: ${item.attachments.joinToString(", ")}", color = JewelTheme.globalColors.text.info)
+                }
+                item.images.forEach { img -> ImageView(img, ide, 240) }
+            }
         }
-        item.images.forEach { img -> ImageView(img, ide, 240) }
     }
 }
 
