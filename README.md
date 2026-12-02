@@ -1,6 +1,6 @@
 # AIGW Sandbox
 
-IntelliJ Platform plugin (id `dev.aigw.sandbox`, IDE 2026.2+) that manages Docker Sandboxes (`sbx`) running Claude Code through the Databricks AI Gateway (`ug claude`). It adds a **Sandboxes** tool window (create/start, sign in to Databricks, connect in an IDE terminal tab, pull, push, diff, stop, reset), a relay for the Databricks OAuth callback on `127.0.0.1:8020`, and a status bar widget showing sign-in state and `ug usage`.
+IntelliJ Platform plugin (id `dev.aigw.sandbox`, IDE 2026.2+) that manages Docker Sandboxes (`sbx`) running Claude Code through the Databricks AI Gateway (`ug claude`). It adds a **Sandboxes** tool window (create/start, sign in to Databricks, connect in an IDE terminal tab, pull, push, diff, stop, reset), an **AIGW Chat** tool window for chatting with Claude in the project sandbox, a relay for the Databricks OAuth callback on `127.0.0.1:8020`, and a status bar widget showing sign-in state and `ug usage`.
 
 ## Prerequisites
 
@@ -48,7 +48,7 @@ Example for a repo with a `ug claude` overlay env file:
 
 Each sandbox is a card:
 
-- **Header:** name, status, a Start/Stop toggle (run/stop icon), Connect (terminal icon) and `⋯` (Reset).
+- **Header:** name, status, a Start/Stop toggle (run/stop icon), Chat (speech bubble icon, project sandbox), Connect (terminal icon) and `⋯` (Reset).
 - **Sign-in button** (project sandbox): "Sign in to Databricks" when the running sandbox is signed out; greyed out "Signed in" when it is signed in; greyed out while the sandbox is stopped.
 - **Git row** (project sandbox): a dropdown with the sandbox's branches (refresh icon next to it) and Pull / Push / Diff. The local side is always the branch checked out in the IDE; the dropdown picks the sandbox branch Pull and Diff read from and Push writes into. It defaults to the sandbox branch with the same name as yours.
 
@@ -77,6 +77,19 @@ When a project is opened with no env files configured and committed `sbx` env fi
 | Don't Ask Again | Stops asking for this project. |
 
 The prompt is skipped when the only file found is the default `sbxenv.yaml`.
+
+## The chat window
+
+**AIGW Chat** (right tool window bar, or the Chat icon on the project sandbox's card) is a native chat with Claude Code in the project sandbox, built with Jewel (the IDE's Compose UI toolkit).
+
+- **Messages** render as Markdown. Tool calls show as one line each (click to expand the output); a spinner line says what Claude is doing right now.
+- **Edited files:** each reply ends with chips for the files that turn changed (A/M/D; click for the turn's diff). The sidebar lists every file changed in the conversation (click: diff since the chat started; pencil: open your local copy). Changes are detected by comparing snapshots of the sandbox's working tree before and after each turn, so edits made by shell commands count too.
+- **Images:** images Claude opens with Read are shown inline, and so are Markdown images with an absolute sandbox path in its replies (`![shot](/tmp/shot.png)`; the chat tells Claude it can do this). Click an image to open it in the IDE.
+- **Model and effort:** the dropdown in the header lists the models Claude Code offers in the sandbox and the effort levels (low … max). Changes apply from the next message, without restarting the conversation. The choice is remembered per project.
+- **Attach files** with `+`: the open file, recently edited files (yours and Claude's), or "Add File…" for any file, also outside the project. Images are sent inline (up to 5 MB). Unchanged project files are referenced by path; other files (outside the project, or with local changes the sandbox doesn't have) are copied into the sandbox under `/tmp/aigw-attachments/` first.
+- **Enter** sends, **Shift+Enter** adds a line, **Stop** interrupts the running turn. **+** in the header starts a new conversation; otherwise the chat continues the last one, also after an IDE restart (earlier messages aren't shown again).
+
+How it runs: `sbx exec -i --no-progress -w <project dir> <sandbox> claude -p --input-format stream-json --output-format stream-json …` with `--permission-mode bypassPermissions` (the sandbox is the boundary). Plain `claude` is used because signing in (`ug configure`) already points Claude Code at the gateway. The snapshots are commits made from a temporary index and kept under `refs/aigw/chat/*` in the sandbox's repo; the sandbox's branch, index and stash are never touched. New Chat deletes those refs.
 
 ## Buttons
 

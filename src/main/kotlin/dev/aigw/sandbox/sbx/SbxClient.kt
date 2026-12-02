@@ -37,6 +37,14 @@ class SbxClient(private val runner: CliRunner, private val sbx: Path) {
     fun envRun(projectDir: Path, envArgv: List<String>): CliResult =
         runner.run(listOf(exe) + envArgv, workDir = projectDir, timeoutMs = 20 * 60_000L)
 
+    /** Copies a host file into the sandbox: `sbx cp <local> <name>:<sandboxPath>` (absolute sandbox path). */
+    fun copyIn(name: String, local: Path, sandboxPath: String): CliResult =
+        runner.run(listOf(exe, "cp", local.toString(), "$name:$sandboxPath"), timeoutMs = 120_000)
+
+    /** Copies a sandbox file to the host: `sbx cp <name>:<sandboxPath> <local>`. */
+    fun copyOut(name: String, sandboxPath: String, local: Path): CliResult =
+        runner.run(listOf(exe, "cp", "$name:$sandboxPath", local.toString()), timeoutMs = 120_000)
+
     /** Starts a stopped sandbox without attaching an agent. */
     fun wake(name: String): CliResult = runner.run(listOf(exe, "exec", name, "true"))
 
