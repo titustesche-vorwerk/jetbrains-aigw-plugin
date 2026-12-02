@@ -291,13 +291,14 @@ private fun ChatRow(item: ChatItem, ide: ChatIdeActions) {
 @Composable
 private fun UserBubble(item: UserItem, ide: ChatIdeActions) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        val bubbleMaxWidth = maxWidth * 0.85f
         val shape = RoundedCornerShape(10.dp)
         // Tinted with the accent (focus ring) color: grey on grey was hard to tell from the replies. Translucent, so it
         // works on light and dark themes alike.
         val accent = JewelTheme.globalColors.outlines.focused
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             Column(
-                Modifier.widthIn(max = maxWidth * 0.85f)
+                Modifier.widthIn(max = bubbleMaxWidth)
                     .background(accent.copy(alpha = 0.16f), shape)
                     .border(1.dp, accent.copy(alpha = 0.5f), shape)
                     .padding(horizontal = 10.dp, vertical = 7.dp),
