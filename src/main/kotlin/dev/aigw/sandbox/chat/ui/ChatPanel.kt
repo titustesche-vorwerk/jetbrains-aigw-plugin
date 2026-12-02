@@ -63,6 +63,7 @@ import dev.aigw.sandbox.chat.ToolItem
 import dev.aigw.sandbox.chat.ToolStatus
 import dev.aigw.sandbox.chat.TurnEndItem
 import dev.aigw.sandbox.chat.UserItem
+import dev.aigw.sandbox.chat.ago
 import dev.aigw.sandbox.chat.stripMarkdownImages
 import dev.aigw.sandbox.sbx.SandboxStatus
 import dev.aigw.sandbox.ui.AigwNotifications
@@ -83,16 +84,16 @@ import org.jetbrains.jewel.ui.component.TextArea
 import org.jetbrains.jewel.ui.component.VerticallyScrollableContainer
 import org.jetbrains.jewel.ui.icons.AllIconsKeys
 
-/** The chat tab: header (sandbox, model picker, New Chat), messages + edited-files sidebar, attachments, input. */
+/** The chat tab: header (sandbox, model picker, history, New Chat), messages + edited-files sidebar, attachments, input. */
 @Composable
 internal fun ChatPanel(project: Project, service: ChatService, ide: ChatIdeActions) {
     val state by service.state.collectAsState()
     Column(Modifier.fillMaxSize()) {
-        Header(state, onPicker = ide::showModelPicker, onNewChat = service::newChat)
+        Header(state, onPicker = ide::showModelPicker, onHistory = ide::showHistory, onNewChat = service::newChat)
         Divider(Orientation.Horizontal, Modifier.fillMaxWidth())
         Row(Modifier.weight(1f).fillMaxWidth()) {
             ProvideMarkdownStyling(project) {
-                Messages(state, ide, Modifier.weight(1f).fillMaxHeight())
+                Messages(state, ide, service::openConversation, Modifier.weight(1f).fillMaxHeight())
             }
             if (state.transcript.sessionFiles.isNotEmpty()) {
                 Divider(Orientation.Vertical, Modifier.fillMaxHeight())
@@ -117,7 +118,7 @@ internal fun ChatPanel(project: Project, service: ChatService, ide: ChatIdeActio
 }
 
 @Composable
-private fun Header(state: ChatState, onPicker: () -> Unit, onNewChat: () -> Unit) {
+private fun Header(state: ChatState, onPicker: () -> Unit, onHistory: () -> Unit, onNewChat: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -138,12 +139,15 @@ private fun Header(state: ChatState, onPicker: () -> Unit, onNewChat: () -> Unit
                 Icon(AllIconsKeys.General.ChevronDown, contentDescription = null)
             }
         }
+        IconButton(onClick = onHistory, enabled = running) {
+            Icon(AllIconsKeys.General.History, contentDescription = "Earlier conversations")
+        }
         IconButton(onClick = onNewChat) { Icon(AllIconsKeys.General.Add, contentDescription = "New chat") }
     }
 }
 
 @Composable
-private fun Messages(state: ChatState, ide: ChatIdeActions, modifier: Modifier) {
+private fun Messages(state: ChatState, ide: ChatIdeActions, onOpen: (String) -> Unit, modifier: Modifier) {
     val items = state.transcript.items
     val listState = rememberLazyListState()
     // Follow the conversation: scroll to the end when an item is added or the last one grows.
@@ -157,13 +161,50 @@ private fun Messages(state: ChatState, ide: ChatIdeActions, modifier: Modifier) 
             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (items.isEmpty()) {
+            if (items.isEmpty() && state.loading) {
+                item("loading") {
+                    Row(
+                        Modifier.padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CircularProgressIndicator()
+                        Text("Loading the conversation…", color = JewelTheme.globalColors.text.info)
+                    }
+                }
+            } else if (items.isEmpty()) {
                 item("empty") {
                     Text(
                         "Ask Claude about this project. It works in the sandbox; the files it changes show up below each reply and on the right.",
                         color = JewelTheme.globalColors.text.info,
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
+                }
+                val recent = state.conversations.filter { it.id != state.conversationId }.take(RECENT_ON_EMPTY)
+                if (recent.isNotEmpty()) {
+                    item("recent") {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Recent conversations", fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 2.dp))
+                            recent.forEach { c ->
+                                Row(
+                                    Modifier.fillMaxWidth().clickable { onOpen(c.id) }.padding(vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(AllIconsKeys.General.History, contentDescription = null)
+                                    Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(ago(c.modifiedEpochSec), color = JewelTheme.globalColors.text.info, maxLines = 1)
+                                }
+                            }
+                            if (state.conversations.count { it.id != state.conversationId } > recent.size) {
+                                Text(
+                                    "All conversations…",
+                                    color = JewelTheme.globalColors.text.info,
+                                    modifier = Modifier.clickable { ide.showHistory() }.padding(vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             items(items, key = { it.id }) { item -> ChatRow(item, ide) }
@@ -400,3 +441,5 @@ private fun Blocked(message: String, action: String?, onAction: () -> Unit) {
         if (action != null) DefaultButton(onClick = onAction) { Text(action) }
     }
 }
+
+private const val RECENT_ON_EMPTY = 5
