@@ -17,6 +17,7 @@
                     factoryClass="dev.aigw.sandbox.ui.SandboxToolWindowFactory"/>
         <statusBarWidgetFactory id="AigwStatus" order="first"
                                 implementation="dev.aigw.sandbox.ui.AigwStatusWidgetFactory"/>
+        <postStartupActivity implementation="dev.aigw.sandbox.ui.envsetup.ImportEnvFilesActivity"/>
         <notificationGroup id="AIGW Sandbox" displayType="BALLOON"/>
     </extensions>
 </idea-plugin>

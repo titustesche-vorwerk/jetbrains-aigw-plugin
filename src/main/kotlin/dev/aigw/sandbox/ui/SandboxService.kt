@@ -7,7 +7,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
@@ -429,7 +429,7 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
             is LoadedSetup.Unreadable -> AigwNotifications.notify(
                 project, NotificationType.ERROR, "Can't read ${loaded.path}", notificationText(loaded.error),
                 *listOfNotNull(loaded.file?.let { f ->
-                    AigwNotifications.action(project, "Open File") { FileEditorManager.getInstance(project).openFile(f, true) }
+                    AigwNotifications.action(project, "Open File") { OpenFileDescriptor(project, f).navigate(true) }
                 }).toTypedArray(),
             )
             is LoadedSetup.Ok -> {
