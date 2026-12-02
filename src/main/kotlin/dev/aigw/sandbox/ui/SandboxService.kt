@@ -4,8 +4,10 @@ import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
@@ -41,6 +43,14 @@ import dev.aigw.sandbox.sbx.SbxException
 import dev.aigw.sandbox.sbx.sortForProject
 import dev.aigw.sandbox.settings.AigwAppSettings
 import dev.aigw.sandbox.settings.AigwProjectSettings
+import dev.aigw.sandbox.sbx.envfile.SavePlan
+import dev.aigw.sandbox.sbx.envfile.Target
+import dev.aigw.sandbox.sbx.envfile.needsSetup
+import dev.aigw.sandbox.sbx.envfile.setupPaths
+import dev.aigw.sandbox.ui.envsetup.EnvFilesWriter
+import dev.aigw.sandbox.ui.envsetup.EnvSetupDialog
+import dev.aigw.sandbox.ui.envsetup.LoadedSetup
+import dev.aigw.sandbox.ui.envsetup.loadEnvSetup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -361,6 +371,95 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
         )
     }
 
+    // ---- env file setup ----
+
+    /** EDT entry for Create: [start] with null, which opens the env file setup when an env file is missing. */
+    fun createOrSetup() = start(null)
+
+    /**
+     * EDT entry: loads [localPaths] / [cloudPaths] (default: the configured ones, see [setupPaths]) off the EDT and
+     * shows the setup dialog. A file that exists but doesn't parse is reported instead, and never replaced.
+     */
+    fun openEnvSetup(localPaths: List<String>? = null, cloudPaths: List<String>? = null, fromCreate: Boolean = false) {
+        val dir = projectDir() ?: error("Project has no base directory")
+        val st = AigwProjectSettings.getInstance(project).state
+        val locals = localPaths ?: setupPaths(st.envFiles)
+        val clouds = cloudPaths ?: st.cloudEnvFiles.toList()
+        val sandboxName = st.sandboxName.orEmpty()
+        val envArgs = st.envArgs.toList()
+        saveAllDocuments()
+        cs.launch {
+            val loaded = try {
+                withContext(Dispatchers.IO) { loadEnvSetup(dir, locals, clouds, sandboxName, envArgs) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AigwNotifications.error(project, "Could not read the env files", e.message ?: e.toString())
+                return@launch
+            }
+            withContext(Dispatchers.EDT) {
+                AigwNotifications.guard(project, "Edit env files") { showEnvSetup(dir, loaded, fromCreate) }
+            }
+        }
+    }
+
+    private fun showEnvSetup(dir: Path, loaded: LoadedSetup, fromCreate: Boolean) {
+        when (loaded) {
+            is LoadedSetup.Unreadable -> AigwNotifications.notify(
+                project, NotificationType.ERROR, "Can't read ${loaded.path}", notificationText(loaded.error),
+                *listOfNotNull(loaded.file?.let { f ->
+                    AigwNotifications.action(project, "Open File") { OpenFileDescriptor(project, f).navigate(true) }
+                }).toTypedArray(),
+            )
+            is LoadedSetup.Ok -> {
+                val dialog = EnvSetupDialog(
+                    project, loaded.state, AigwAppSettings.getInstance().state.workspaceHost, dir, loaded.probe,
+                    canCreate = canCreateProjectSandbox(), preferCreate = fromCreate,
+                )
+                if (!dialog.showAndGet()) return
+                val plan = dialog.plan ?: return
+                finishEnvSetup(dir, plan, loaded.state.target, dialog.createAfterSave)
+            }
+        }
+    }
+
+    /** Writes the planned files (VFS refresh off the EDT, writes on it), then the settings, then optionally creates. */
+    private fun finishEnvSetup(dir: Path, plan: SavePlan, target: Target, create: Boolean) {
+        cs.launch {
+            try {
+                withContext(Dispatchers.IO) { EnvFilesWriter.refreshTargets(dir, plan.writes) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                thisLogger().warn("VFS refresh before saving env files failed", e)
+            }
+            withContext(Dispatchers.EDT) {
+                AigwNotifications.guard(project, "Save env files") {
+                    EnvFilesWriter.write(project, dir, plan.writes)
+                    applyEnvSettings(plan, target, dir)
+                    if (create) start(null)
+                }
+            }
+        }
+    }
+
+    /**
+     * Local save: the env files (stored empty when they equal the default), env args and sandbox name (empty when it
+     * equals the default name). Cloud save: the cloud env files only.
+     */
+    private fun applyEnvSettings(plan: SavePlan, target: Target, dir: Path) {
+        val st = AigwProjectSettings.getInstance(project).state
+        if (target == Target.CLOUD) {
+            st.cloudEnvFiles = plan.cloudEnvFiles.toMutableList()
+            return
+        }
+        st.envFiles = if (plan.envFiles == listOf(AigwProjectSettings.DEFAULT_ENV_FILE)) mutableListOf() else plan.envFiles.toMutableList()
+        st.envArgs = plan.envArgs.toMutableList()
+        val defaultName = AigwProjectSettings.effectiveSandboxName("", dir.fileName?.toString() ?: project.name)
+        st.sandboxName = plan.sandboxName.trim().takeIf { it != defaultName }.orEmpty()
+        warnedMissingEnvFiles.clear()
+    }
+
     /** A child scope of the service scope (cancelled with the project), e.g. for UI collectors. */
     fun childScope(name: String): CoroutineScope = cs.childScope(name)
 
@@ -660,10 +759,32 @@ class SandboxService(private val project: Project, private val cs: CoroutineScop
 
     /**
      * Starts [s], or creates the project sandbox when [s] is null. The project sandbox goes through
-     * `sbx --no-input env run --detach …` in a Run console; other sandboxes are woken with `sbx exec <name> true`.
+     * `sbx --no-input env run --detach …` in a Run console, unless one of its env files is missing: then the env file
+     * setup dialog opens instead. Other sandboxes are woken with `sbx exec <name> true`.
      */
     fun start(s: Sandbox?) {
-        if (s != null && !isNamedProjectSandbox(s)) wake(s) else runProjectEnvRun(s, force = false)
+        if (s != null && !isNamedProjectSandbox(s)) wake(s) else runProjectEnvRunOrSetup(s)
+    }
+
+    /** Every Create/Start of the project sandbox (toolbar, card, "Create again", Pull's start offer) passes here. */
+    private fun runProjectEnvRunOrSetup(s: Sandbox?) {
+        val dir = projectDir() ?: return runProjectEnvRun(s, force = false)
+        val files = AigwProjectSettings.getInstance(project).effectiveEnvFiles()
+        cs.launch {
+            val missing = try {
+                withContext(Dispatchers.IO) { needsSetup(files) { Files.isRegularFile(dir.resolve(it).normalize()) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AigwNotifications.error(project, "Could not check the env files", e.message ?: e.toString())
+                return@launch
+            }
+            withContext(Dispatchers.EDT) {
+                AigwNotifications.guard(project, if (s == null) "Create project sandbox" else "Start ${s.name}") {
+                    if (missing) openEnvSetup(fromCreate = true) else runProjectEnvRun(s, force = false)
+                }
+            }
+        }
     }
 
     private fun runProjectEnvRun(s: Sandbox?, force: Boolean) {

@@ -5,7 +5,7 @@ IntelliJ Platform plugin (id `dev.aigw.sandbox`, IDE 2026.2+) that manages Docke
 ## Prerequisites
 
 - The `sbx` Docker Sandboxes CLI (found via the configured path, `PATH`, `/opt/homebrew/bin` or `/usr/local/bin`) and `git`.
-- A repository with an `sbxenv.yaml` (plus the `ug` overlay env file, e.g. `sandbox_config/sbxenv.ug-claude.yaml`) that defines the sandbox.
+- An `sbxenv.yaml` (plus optionally the `ug` overlay env file, e.g. `sandbox_config/sbxenv.ug-claude.yaml`) that defines the sandbox. If the project has none, the panel can create them for you (see "Setting up env files").
 - Access to a Databricks workspace with the AI Gateway.
 
 ## Install
@@ -35,7 +35,8 @@ Per project:
 | Field | Default | Notes |
 |---|---|---|
 | Sandbox name | `ug-claude-<project dir name>` | |
-| Env files (one per line) | `sbxenv.yaml` | Relative to the project root. |
+| Env files (one per line) | `sbxenv.yaml` | Relative to the project root. Local env files. |
+| Cloud env files | empty | Not shown here: set through the setup dialog (Cloud target) or the import prompt. Stored per project in `.idea/aigw-sandbox.xml`. |
 | Env args (one per line) | empty | Passed as `--env-arg`, e.g. `ugWorkspace=https://<host>`. Added automatically when an env file declares the arg and none is set here: `sandbox=<name>`, and `ugWorkspace=https://<workspace host>` (from the workspace host setting). |
 
 Example for a repo with a `ug claude` overlay env file:
@@ -53,13 +54,37 @@ Each sandbox is a card:
 
 Greyed-out controls say why in their tooltip.
 
+### Setting up env files
+
+The toolbar's **Edit Env Files…** and the **Create** button (when an env file is missing) open the setup dialog.
+
+- **Local / Cloud:** the target the files are for. Local files are the project's env files; cloud files are kept in a separate list (stored per project).
+- **One tab per env file**, in merge order (the first is the base). Native tables and typed controls cover the fields of the Docker env file format; keys the form doesn't know are kept when you save.
+- **Saving** writes `schemaVersion: "1"` and a header comment at the top of every generated file. An existing file with invalid YAML is never overwritten: the dialog reports the parse error instead.
+- **Bundled `ug-claude` kit:** the dialog can create `sandbox_config/ug-claude/` for the `ug` overlay. An existing kit folder is never overwritten.
+- **Create after save:** the dialog can start the sandbox right after saving.
+
+Format reference: https://docs.docker.com/ai/sandboxes/configuration/environment-files/
+
+### Import prompt
+
+When a project is opened with no env files configured and committed `sbx` env files are found (`sbxenv.yaml`, `<x>.sbxenv.yaml` or `sbxenv.<x>.yaml` with `schemaVersion: "1"`, in the project root or a direct subfolder), a notification offers:
+
+| Action | Result |
+|---|---|
+| Import… | Pick and order the files; cloud files (name starting with `cloud`) go to the cloud list, the rest to the env files. |
+| Open in Setup Dialog | Opens the setup dialog with the detected files. |
+| Don't Ask Again | Stops asking for this project. |
+
+The prompt is skipped when the only file found is the default `sbxenv.yaml`.
+
 ## Buttons
 
 `<env args>` below means: the env files, `--name <sandbox>`, and one `--env-arg` per env arg. "Project sandbox" is the one named in the project settings; other sandboxes listed by `sbx ls` get the subset of actions marked.
 
 | Button | What it runs / does | Safety |
 |---|---|---|
-| Start / Create | Project sandbox: `sbx --no-input env run --detach <env args>` in a Run console. Other sandboxes: `sbx exec <name> true` (wakes it). On success it relays the OAuth callback and signs in if needed. | If sbx wants confirmation, a notification offers "Apply anyway", which reruns with `--force`. |
+| Start / Create | Project sandbox: if an env file is missing, opens the setup dialog first. Otherwise `sbx --no-input env run --detach <env args>` in a Run console. Other sandboxes: `sbx exec <name> true` (wakes it). On success it relays the OAuth callback and signs in if needed. | If sbx wants confirmation, a notification offers "Apply anyway", which reruns with `--force`. |
 | Sign in to Databricks | In the sandbox: if the profile is missing from `~/.databrickscfg`, appends `[<profile>]` with `host = <host>`; then `ug configure --agents claude --profile <profile>`. Project sandbox only. | One browser login. |
 | Connect | Opens an IDE Terminal tab named after the sandbox (or focuses the existing one) whose process is `sbx env run <env args>` (project sandbox, attached) or `sbx run --name <name>` (others), started in the project dir without a shell. | The tab keeps the output after the agent exits; Connect then replaces it with a fresh one. |
 | Pull | Fetches the selected sandbox branch from the `sandbox-<name>` git remote (`git fetch`), sets `remote.pushDefault=origin`, and merges it into the current local branch via the IDE's Git merge. Offers to start a stopped sandbox first. | Never stashes or resets. Refuses on a detached HEAD or uncommitted changes (checked again right before the merge). Never pushes. |
