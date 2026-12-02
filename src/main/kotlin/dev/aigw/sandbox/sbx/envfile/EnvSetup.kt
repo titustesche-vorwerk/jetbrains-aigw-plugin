@@ -70,7 +70,8 @@ data class SavePlan(
     val errors: List<Problem>,
 )
 
-private fun resolveSibling(filePath: String, rel: String): String {
+/** [rel] (relative to the folder of [filePath]) as a project-relative path. */
+internal fun resolveSibling(filePath: String, rel: String): String {
     val dir = filePath.replace('\\', '/').substringBeforeLast('/', "")
     return Paths.get(dir.ifEmpty { "." }).resolve(rel).normalize().toString().replace('\\', '/').removePrefix("./")
 }
