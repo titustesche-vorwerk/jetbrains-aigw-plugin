@@ -32,7 +32,10 @@ interface AgentSession {
     }
 }
 
-/** How to start Claude Code in a sandbox. [resume] continues an earlier session (its context stays with Claude). */
+/**
+ * How to start Claude Code in a sandbox. [resume] continues an earlier session (its context stays with Claude);
+ * otherwise [sessionId], if set, is the id the new session gets, so it's known before Claude reports it.
+ */
 data class ClaudeLaunch(
     val sbx: String,
     val sandbox: String,
@@ -41,6 +44,7 @@ data class ClaudeLaunch(
     val effort: String?,
     val resume: String?,
     val systemNote: String = CHAT_SYSTEM_NOTE,
+    val sessionId: String? = null,
 )
 
 /**
@@ -62,7 +66,12 @@ fun claudeArgv(l: ClaudeLaunch): List<String> = buildList {
     )
     l.model?.takeIf { it.isNotBlank() }?.let { addAll(listOf("--model", it)) }
     l.effort?.takeIf { it.isNotBlank() }?.let { addAll(listOf("--effort", it)) }
-    l.resume?.takeIf { it.isNotBlank() }?.let { addAll(listOf("--resume", it)) }
+    val resume = l.resume?.takeIf { it.isNotBlank() }
+    if (resume != null) {
+        addAll(listOf("--resume", resume))
+    } else {
+        l.sessionId?.takeIf { it.isNotBlank() }?.let { addAll(listOf("--session-id", it)) }
+    }
 }
 
 const val CHAT_SYSTEM_NOTE =

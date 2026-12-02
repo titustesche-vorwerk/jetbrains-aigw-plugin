@@ -48,6 +48,12 @@ class SnapshotsTest {
         assertTrue(argv.containsAll(listOf("--input-format", "stream-json", "--output-format", "--verbose", "--include-partial-messages")))
         assertEquals(listOf("--model", "sonnet", "--effort", "high", "--resume", "s1"), argv.takeLast(6))
         val bare = claudeArgv(ClaudeLaunch("/bin/sbx", "sb", "/w", null, "", null, "n"))
-        assertTrue("--model" !in bare && "--effort" !in bare && "--resume" !in bare)
+        assertTrue("--model" !in bare && "--effort" !in bare && "--resume" !in bare && "--session-id" !in bare)
+        // A new conversation gets its id up front; resuming one doesn't pass it again (Claude rejects a used id).
+        val fresh = claudeArgv(ClaudeLaunch("/bin/sbx", "sb", "/w", null, null, resume = null, sessionId = "id-1"))
+        assertEquals(listOf("--session-id", "id-1"), fresh.takeLast(2))
+        val resumed = claudeArgv(ClaudeLaunch("/bin/sbx", "sb", "/w", null, null, resume = "id-1", sessionId = "id-1"))
+        assertEquals(listOf("--resume", "id-1"), resumed.takeLast(2))
+        assertTrue("--session-id" !in resumed)
     }
 }

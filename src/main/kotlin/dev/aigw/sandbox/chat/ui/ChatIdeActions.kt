@@ -30,6 +30,7 @@ import dev.aigw.sandbox.chat.ChatService
 import dev.aigw.sandbox.chat.EditedFile
 import dev.aigw.sandbox.chat.FileStatus
 import dev.aigw.sandbox.chat.ImageData
+import dev.aigw.sandbox.chat.ago
 import dev.aigw.sandbox.chat.attachMenu
 import dev.aigw.sandbox.ui.AigwNotifications
 import java.awt.MouseInfo
@@ -62,6 +63,36 @@ internal class ChatIdeActions(private val project: Project, private val service:
             null, group, SimpleDataContext.getProjectContext(project), JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, true, POPUP_PLACE,
         )
         pointer()?.let { popup.show(it) } ?: popup.showCenteredInCurrentWindow(project)
+    }
+
+    /** Lists the conversations in the sandbox (fresh, so ones from a terminal session show up too) and opens the one picked. */
+    fun showHistory() {
+        val at = pointer()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val list = runCatching { service.refreshConversations() }.getOrElse { service.state.value.conversations }
+            ApplicationManager.getApplication().invokeLater({
+                if (project.isDisposed) return@invokeLater
+                AigwNotifications.guard(project, "Show conversations") {
+                    if (list.isEmpty()) {
+                        AigwNotifications.info(project, "No earlier conversations", "Conversations with Claude in this sandbox show up here.")
+                        return@guard
+                    }
+                    val current = service.state.value.conversationId
+                    val group = DefaultActionGroup()
+                    group.add(object : DumbAwareAction("New Chat") {
+                        override fun actionPerformed(e: AnActionEvent) = service.newChat()
+                    })
+                    group.add(Separator.create("Conversations"))
+                    list.forEach { c ->
+                        group.add(Choice("${c.title}  ·  ${ago(c.modifiedEpochSec)}", c.id == current) { service.openConversation(c.id) })
+                    }
+                    val popup = JBPopupFactory.getInstance().createActionGroupPopup(
+                        null, group, SimpleDataContext.getProjectContext(project), JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, true, POPUP_PLACE,
+                    )
+                    at?.let { popup.show(it) } ?: popup.showCenteredInCurrentWindow(project)
+                }
+            }, ModalityState.nonModal())
+        }
     }
 
     fun showAttachMenu() = AigwNotifications.guard(project, "Attach file") {
