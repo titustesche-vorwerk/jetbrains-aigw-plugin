@@ -35,8 +35,14 @@ data class ChatState(
     /** The project sandbox as last listed, or null if it doesn't exist. */
     val sandboxStatus: SandboxStatus? = null,
     val starting: Boolean = false,
+    /** Session id of the open conversation (also for a new one, before Claude has saved anything). */
+    val conversationId: String = "",
+    /** An earlier conversation is being read from the sandbox. */
+    val loading: Boolean = false,
+    /** Earlier conversations in the sandbox, newest first, as last listed. */
+    val conversations: List<ConversationInfo> = emptyList(),
 ) {
-    val canSend: Boolean get() = sandboxStatus == SandboxStatus.RUNNING && !transcript.busy
+    val canSend: Boolean get() = sandboxStatus == SandboxStatus.RUNNING && !transcript.busy && !loading
 
     /** Label of the model/effort picker, e.g. "Claude Opus 5.5 · high". */
     val pickerLabel: String
@@ -52,6 +58,9 @@ data class ChatState(
 /**
  * The chat with Claude in the project sandbox: one [AgentSession] at a time, plus a snapshot of the sandbox's working
  * tree before and after each turn, from which the edited files under each turn and in the sidebar come.
+ *
+ * Earlier conversations are Claude's own session logs in the sandbox (see `ChatHistory.kt`); opening one replays its
+ * log and resumes the session. Snapshots are kept per conversation, so its diffs come back too.
  */
 @Service(Service.Level.PROJECT)
 class ChatService(private val project: Project, private val cs: CoroutineScope) : Disposable {
@@ -62,12 +71,23 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
     private val lock = Any()
     private var session: AgentSession? = null
 
-    /** Snapshot ops and uploads run one at a time, in order. */
+    /** Snapshot ops, uploads and conversation loads run one at a time, in order. */
     @OptIn(ExperimentalCoroutinesApi::class)
     private val sandboxOps = Dispatchers.IO.limitedParallelism(1)
 
-    /** Labels snapshot refs, so a new conversation never reuses an old one's refs. */
-    private var conversationKey = newKey()
+    /** Session id of the open conversation; also labels its snapshot refs and attachment copies. */
+    @Volatile
+    private var conversationId: String = newId()
+
+    /** Claude has a log for [conversationId], so the next process resumes it rather than starting it. */
+    @Volatile
+    private var resumable = false
+
+    /** A conversation to read from the sandbox once it runs (the one open before an IDE restart, or one picked). */
+    @Volatile
+    private var pendingRestore: String? = null
+
+    @Volatile
     private var lastSnapshot: String? = null
     private val turnBefore = ConcurrentHashMap<Int, String>()
     private val loadingImages = ConcurrentHashMap.newKeySet<String>()
@@ -77,9 +97,19 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
     @Volatile
     private var unacked: PreparedMessage? = null
 
+    /** Attachment copies made in this conversation (numbers their file names). */
+    private var uploads = 0
+
     init {
         val st = AigwProjectSettings.getInstance(project).state
-        _state.update { it.copy(model = st.chatModel.orEmpty(), effort = st.chatEffort.orEmpty()) }
+        st.chatSessionId?.takeIf(::isSessionId)?.let {
+            conversationId = it
+            resumable = true
+            pendingRestore = it
+        }
+        _state.update {
+            it.copy(model = st.chatModel.orEmpty(), effort = st.chatEffort.orEmpty(), conversationId = conversationId)
+        }
         val sandboxes = SandboxService.getInstance(project)
         cs.launch {
             sandboxes.sandboxes.collect { list -> onSandboxes(list) }
@@ -88,24 +118,140 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
 
     private fun sandboxService() = SandboxService.getInstance(project)
 
+    private fun settings() = AigwProjectSettings.getInstance(project).state
+
     private fun onSandboxes(list: List<Sandbox>) {
         val name = sandboxService().projectSandboxName()
         val s = list.firstOrNull { it.name == name }
         _state.update { it.copy(sandbox = name, sandboxStatus = s?.status) }
         if (s?.status != SandboxStatus.RUNNING) synchronized(lock) { session?.let { if (!it.alive) session = null } }
+        if (s?.status == SandboxStatus.RUNNING && pendingRestore != null) cs.launch(sandboxOps) { restorePending() }
     }
 
-    /** Called when the window opens: lists sandboxes, then starts the agent if the sandbox runs (to show its models). */
+    /** Called when the window opens: lists sandboxes, then (if the sandbox runs) loads the open conversation and starts the agent. */
     fun opened() {
         cs.launch(Dispatchers.IO) {
             sandboxService().refreshAndGet()?.let { onSandboxes(it) }
-            if (_state.value.sandboxStatus == SandboxStatus.RUNNING) ensureSession()
+            if (_state.value.sandboxStatus == SandboxStatus.RUNNING) {
+                cs.launch(sandboxOps) {
+                    restorePending()
+                    ensureSession()
+                    refreshConversations()
+                }
+            }
+        }
+    }
+
+    // ---- conversations ----
+
+    /** Lists the earlier conversations in the sandbox (and keeps them in [ChatState.conversations]). Background only. */
+    fun refreshConversations(): List<ConversationInfo> {
+        val dir = project.basePath ?: return emptyList()
+        val st = _state.value
+        if (st.sandboxStatus != SandboxStatus.RUNNING) return st.conversations
+        val r = sandboxService().sbx().exec(st.sandbox, listOf("sh", "-c", LIST_CONVERSATIONS_SCRIPT, "aigw-list", claudeProjectDirName(dir)))
+        if (!r.ok) {
+            log.info("Listing conversations failed: ${r.stderr.ifBlank { r.stdout }}")
+            return st.conversations
+        }
+        val list = parseConversationList(r.stdout)
+        _state.update { it.copy(conversations = list) }
+        return list
+    }
+
+    /** Opens an earlier conversation: shows its messages and continues it with the next message. */
+    fun openConversation(id: String) {
+        if (!isSessionId(id) || id == conversationId) return
+        val old = switchTo(id, resumable = true)
+        settings().chatSessionId = id
+        pendingRestore = id
+        _state.update { it.copy(loading = it.sandboxStatus == SandboxStatus.RUNNING) }
+        cs.launch(sandboxOps) {
+            old?.close()
+            restorePending()
+            if (conversationId == id && _state.value.sandboxStatus == SandboxStatus.RUNNING) ensureSession()
+        }
+    }
+
+    fun newChat() {
+        val old = switchTo(newId(), resumable = false)
+        settings().chatSessionId = ""
+        cs.launch(sandboxOps) {
+            old?.close()
+            runCatching { snapshots()?.prune() }.onFailure { log.info("Pruning old snapshots failed", it) }
+            if (_state.value.sandboxStatus == SandboxStatus.RUNNING) {
+                ensureSession()
+                refreshConversations()
+            }
+        }
+    }
+
+    /** Makes [id] the open conversation with an empty transcript. Returns the old session, for the caller to close. */
+    private fun switchTo(id: String, resumable: Boolean): AgentSession? {
+        val old = synchronized(lock) { session.also { session = null } }
+        unacked = null
+        pendingRestore = null
+        conversationId = id
+        this.resumable = resumable
+        lastSnapshot = null
+        turnBefore.clear()
+        loadingImages.clear()
+        uploads = 0
+        _state.update {
+            it.copy(transcript = Transcript(models = it.transcript.models), attachments = emptyList(), conversationId = id, loading = false)
+        }
+        return old
+    }
+
+    /** Runs on [sandboxOps]. Reads [pendingRestore]'s log and snapshots from the sandbox and shows them. */
+    private fun restorePending() {
+        val id = pendingRestore ?: return
+        if (id != conversationId) {
+            pendingRestore = null
+            return
+        }
+        val dir = project.basePath ?: return
+        val st = _state.value
+        if (st.sandboxStatus != SandboxStatus.RUNNING) return
+        pendingRestore = null
+        _state.update { it.copy(loading = true) }
+        try {
+            val r = sandboxService().sbx().exec(
+                st.sandbox, listOf("sh", "-c", READ_CONVERSATION_SCRIPT, "aigw-read", claudeProjectDirName(dir), id), timeoutMs = 120_000,
+            )
+            if (id != conversationId) return
+            if (!r.ok) {
+                if (r.exitCode == 3) {
+                    // The sandbox doesn't have it (anymore), so it can't be resumed either.
+                    switchTo(newId(), resumable = false)
+                    settings().chatSessionId = ""
+                    dispatch(ChatAction.Notice("That conversation isn't in the sandbox anymore; this is a new one.", false))
+                } else {
+                    dispatch(ChatAction.Notice("Couldn't load the conversation: ${r.stderr.ifBlank { r.stdout }.trim()}", true))
+                }
+                return
+            }
+            var t = replayConversation(r.stdout.lineSequence(), id, dir)
+            val snaps = snapshots()
+            val refs = runCatching { snaps?.refs(id) }.getOrNull().orEmpty()
+            val turns = pairTurnSnapshots(refs)
+            val diffs = runCatching { snaps?.turnDiffs(turns) }.getOrNull().orEmpty()
+            for ((turn, files) in diffs) t = reduce(t, ChatAction.TurnFiles(turn, files))
+            if (id != conversationId) return
+            lastSnapshot = turns.lastOrNull()?.after ?: refs["base"]
+            _state.update { it.copy(transcript = t.copy(models = it.transcript.models)) }
+            loadNewImages()
+        } catch (e: Exception) {
+            log.warn("Loading conversation $id failed", e)
+            dispatch(ChatAction.Notice("Couldn't load the conversation: ${e.message}", true))
+        } finally {
+            if (id == conversationId) _state.update { it.copy(loading = false) }
         }
     }
 
     // ---- session ----
 
-    /** Background only. Returns the live session, starting one if needed (resuming the last conversation). */
+    /** Background only. Returns the live session, starting one if needed (resuming the open conversation if Claude has it). */
     private fun ensureSession(): AgentSession? {
         synchronized(lock) {
             session?.takeIf { it.alive }?.let { return it }
@@ -118,11 +264,14 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
                 dispatch(ChatAction.Notice(e.message ?: "sbx not found", true))
                 return null
             }
-            val resume = st.transcript.sessionId ?: AigwProjectSettings.getInstance(project).state.chatSessionId?.ifBlank { null }
-            val launch = ClaudeLaunch(sbx, st.sandbox, dir, st.model.ifEmpty { null }, st.effort.ifEmpty { null }, resume)
+            val id = conversationId
+            val launch = ClaudeLaunch(
+                sbx, st.sandbox, dir, st.model.ifEmpty { null }, st.effort.ifEmpty { null },
+                resume = id.takeIf { resumable }, sessionId = id,
+            )
             _state.update { it.copy(starting = true) }
             val created = try {
-                ClaudeSession(launch, Listener(launch))
+                ClaudeSession(launch, Listener(launch, id))
             } catch (e: Exception) {
                 log.warn("Could not start Claude", e)
                 dispatch(ChatAction.Notice("Could not start Claude: ${e.message}", true))
@@ -131,26 +280,36 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
                 _state.update { it.copy(starting = false) }
             }
             session = created
-            if (created != null && resume != null && st.transcript.items.isEmpty()) {
-                dispatch(ChatAction.Notice("Continuing your last conversation. Earlier messages aren't shown; use New Chat to start over.", false))
+            if (created != null && lastSnapshot == null) {
+                cs.launch(sandboxOps) {
+                    if (conversationId == id && lastSnapshot == null) snapshots()?.take("$id/base", null)?.let { lastSnapshot = it.commit }
+                }
             }
-            if (created != null && lastSnapshot == null) cs.launch(sandboxOps) { snapshots()?.take("$conversationKey-base", null)?.let { lastSnapshot = it.commit } }
             return created
         }
     }
 
-    private inner class Listener(private val launch: ClaudeLaunch) : AgentSession.Listener {
+    /** Events of a session started for conversation [conversation]; dropped once another conversation is open. */
+    private inner class Listener(private val launch: ClaudeLaunch, @field:Volatile private var conversation: String) : AgentSession.Listener {
         @Volatile
         private var sawInit = false
 
+        private val current get() = conversationId == conversation
+
         override fun onEvent(event: StreamEvent) {
+            if (!current) return
             val before = _state.value.transcript
             if (event is StreamEvent.Init) {
                 sawInit = true
                 unacked = null
-                if (event.sessionId != AigwProjectSettings.getInstance(project).state.chatSessionId) {
-                    AigwProjectSettings.getInstance(project).state.chatSessionId = event.sessionId
+                resumable = true
+                if (event.sessionId != conversationId) {
+                    log.info("Claude reported session ${event.sessionId}, expected $conversationId")
+                    conversationId = event.sessionId
+                    conversation = event.sessionId
+                    _state.update { it.copy(conversationId = event.sessionId) }
                 }
+                if (event.sessionId != settings().chatSessionId) settings().chatSessionId = event.sessionId
                 if (!before.busy) lastSnapshot?.let { turnBefore[before.turn + 1] = it } // a turn Claude started itself
             }
             dispatch(ChatAction.Stream(event, project.basePath))
@@ -165,12 +324,16 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
 
         override fun onExit(message: String?) {
             synchronized(lock) { if (session?.alive != true) session = null }
+            if (!current) return
             val retry = unacked
             if (message != null && !sawInit && launch.resume != null) {
-                // Most likely the stored session no longer exists in the sandbox: start fresh.
-                AigwProjectSettings.getInstance(project).state.chatSessionId = ""
-                _state.update { it.copy(transcript = it.transcript.copy(sessionId = null)) }
-                dispatch(ChatAction.Notice("Couldn't continue the last conversation; started a new one.", false))
+                // Most likely the session no longer exists in the sandbox: start a new one (the messages stay on screen).
+                conversationId = newId()
+                resumable = false
+                lastSnapshot = null
+                settings().chatSessionId = ""
+                _state.update { it.copy(conversationId = conversationId, transcript = it.transcript.copy(sessionId = null)) }
+                dispatch(ChatAction.Notice("Couldn't continue this conversation; Claude started a new one.", false))
                 if (retry != null) {
                     cs.launch(Dispatchers.IO) { ensureSession()?.let { s -> unacked = retry; s.send(retry.text, retry.images) } }
                     return
@@ -191,26 +354,31 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
     }
 
     private fun afterTurn(turn: Int) {
+        val id = conversationId
         cs.launch(sandboxOps) {
+            if (id != conversationId) return@launch
             val snaps = snapshots()
             val before = turnBefore.remove(turn) ?: lastSnapshot
             val snap = try {
-                snaps?.take("$conversationKey-t$turn-after", before)
+                snaps?.take("$id/t$turn-after", before)
             } catch (e: Exception) {
                 log.info("Snapshot after turn $turn failed", e)
                 null
             }
+            if (id != conversationId) return@launch
             if (snap != null) lastSnapshot = snap.commit
             dispatch(ChatAction.TurnFiles(turn, snap?.takeIf { before != null }?.changes))
         }
     }
 
     private fun loadNewImages() {
+        val id = conversationId
         val todo = _state.value.transcript.items.filterIsInstance<ImageItem>()
             .filter { it.image == null && it.error == null && it.sandboxPath != null && loadingImages.add(it.id) }
         for (item in todo) {
             cs.launch(Dispatchers.IO) {
                 val result = runCatching { loadSandboxImage(item.sandboxPath!!) }
+                if (id != conversationId) return@launch
                 dispatch(ChatAction.ImageLoaded(item.id, result.getOrNull(), result.exceptionOrNull()?.let { it.message ?: it.toString() }))
             }
         }
@@ -231,8 +399,10 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
         val st = _state.value
         if (!st.canSend || (text.isBlank() && st.attachments.isEmpty())) return
         val attachments = st.attachments
+        val id = conversationId
         _state.update { it.copy(attachments = emptyList()) }
         cs.launch(sandboxOps) {
+            if (id != conversationId) return@launch
             val prepared = try {
                 prepareMessage(text.trim(), attachments, project.basePath?.let { Path.of(it) }, ::upload)
             } catch (e: Exception) {
@@ -248,7 +418,7 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
                 return@launch
             }
             try {
-                snapshots()?.take("$conversationKey-t$turn-before", null)?.let { turnBefore[turn] = it.commit; lastSnapshot = it.commit }
+                snapshots()?.take("$id/t$turn-before", null)?.let { turnBefore[turn] = it.commit; lastSnapshot = it.commit }
             } catch (e: Exception) {
                 log.info("Snapshot before turn $turn failed", e)
             }
@@ -261,12 +431,10 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
         }
     }
 
-    private var uploads = 0
-
     /** Copies [local] into the sandbox and returns its sandbox path. Runs on [sandboxOps]. */
     private fun upload(local: Path): String {
         val name = _state.value.sandbox
-        val target = attachmentTarget(conversationKey, local, ++uploads)
+        val target = attachmentTarget(conversationId, local, ++uploads)
         val sbx = sandboxService().sbx()
         sbx.exec(name, listOf("mkdir", "-p", target.substringBeforeLast('/')))
         val r = sbx.copyIn(name, local, target)
@@ -282,31 +450,15 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
         }
     }
 
-    fun newChat() {
-        val old = synchronized(lock) { session.also { session = null } }
-        unacked = null
-        AigwProjectSettings.getInstance(project).state.chatSessionId = ""
-        val oldKey = conversationKey
-        conversationKey = newKey()
-        lastSnapshot = null
-        turnBefore.clear()
-        _state.update { it.copy(transcript = Transcript(models = it.transcript.models), attachments = emptyList()) }
-        cs.launch(sandboxOps) {
-            old?.close()
-            runCatching { snapshots()?.prune() }.onFailure { log.info("Pruning snapshots of $oldKey failed", it) }
-            if (_state.value.sandboxStatus == SandboxStatus.RUNNING) ensureSession()
-        }
-    }
-
     fun setModel(value: String) {
         _state.update { it.copy(model = value) }
-        AigwProjectSettings.getInstance(project).state.chatModel = value
+        settings().chatModel = value
         cs.launch(Dispatchers.IO) { synchronized(lock) { session }?.takeIf { it.alive }?.let { runCatching { it.setModel(value.ifEmpty { "default" }) } } }
     }
 
     fun setEffort(value: String) {
         _state.update { it.copy(effort = value) }
-        AigwProjectSettings.getInstance(project).state.chatEffort = value
+        settings().chatEffort = value
         if (value.isEmpty()) return // takes effect with the next session; there's no "unset" request
         cs.launch(Dispatchers.IO) { synchronized(lock) { session }?.takeIf { it.alive }?.let { runCatching { it.setEffort(value) } } }
     }
@@ -326,6 +478,6 @@ class ChatService(private val project: Project, private val cs: CoroutineScope) 
 
     companion object {
         fun getInstance(project: Project): ChatService = project.service()
-        private fun newKey() = UUID.randomUUID().toString().take(8)
+        private fun newId() = UUID.randomUUID().toString()
     }
 }
